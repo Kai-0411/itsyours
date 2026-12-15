@@ -1040,6 +1040,8 @@ class ClientSession:
             if ev.kind == "sleep":
                 await asyncio.sleep(ev.ms / 1000.0)
                 continue
+            if ev.kind == "scroll":
+                await asyncio.sleep(0.02)
             self._win_backend.post(ev)
             if ev.kind == "key_down" and ev.key and ev.key not in self.held.keys:
                 self.held.keys.append(ev.key)
