@@ -32,6 +32,14 @@ from freefall.providers.fake import FakeProvider
 from freefall.safety.gate import SafetyGate
 from freefall.safety.killswitch import KillSwitch
 from freefall.types import Frame
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 def one(text, w, h, space=NORM1000):
@@ -84,6 +92,59 @@ def test_drag_inspect_and_scroll_conversion():
     assert c.raw == "click 436 288 right x2"
 
 
+@pytest.mark.parametrize("tool", ["pen", "marker"])
+def test_grid_ink_tracks_the_same_path_as_absolute_points(tool):
+    # A single grid step is less than half a pixel on this crop.
+    line = f"{tool} 0 0" + " 1 1" * 12 + " -12 -12 @path keep"
+    ink = one(line, 320, 180)
+    stroke = one("stroke " + " ".join(f"{n} {n}" for n in range(13)) + " 0 0", 320, 180)
+    x, y = ink.args["x"], ink.args["y"]
+    points = [[x, y]]
+    for dx, dy in ink.args["moves"]:
+        x, y = x + dx, y + dy
+        points.append([x, y])
+    assert points == stroke.args["pts"]
+    assert ink.as_written == line and ink.raw.endswith("@path keep")
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "pen 900 500 100 0 -1000 0",
+        "marker 500 900 0 100 0 -1000",
+        'box 990 990 11 11 "Corner"',
+        "highlight 999 500 2 200",
+        "ellipse 990 990 11 11",
+        "erase 999 500 2 200",
+    ],
+)
+def test_grid_drawings_at_the_edge_still_parse_in_pixels(line):
+    drawing = one(line, 1280, 720)
+    parsed = parse_line(drawing.raw, width=1280, height=720)
+    assert isinstance(parsed, Command), parsed
+    assert parsed.args == drawing.args and drawing.as_written == line
+
+
+@pytest.mark.parametrize("tool", ["line", "arrow"])
+def test_grid_line_with_both_ends_in_one_pixel_is_rejected(tool):
+    line = f"{tool} 100 100 101 100"
+    first, second = parse_all(line + "\nclick 500 500", width=320, height=180, space=NORM1000)
+    assert isinstance(first, Rejected) and first.raw == line and first.index == 0
+    assert second.raw == "click 160 90 left" and second.index == 1
+
+
+@pytest.mark.parametrize(
+    ("line", "width", "height"),
+    [("pen 100 100 300 200 -100 50", 1, 1), ("marker 500 500 1 0 0 1", 320, 180)],
+    ids=["one-pixel-frame", "sub-pixel-moves"],
+)
+def test_grid_ink_that_collapses_to_one_pixel_is_rejected(line, width, height):
+    first, second = parse_all(line + "\nclick 500 500", width=width, height=height, space=NORM1000)
+    assert isinstance(first, Rejected) and "longer than one pixel" in first.reason, first
+    assert first.raw == line and first.index == 0
+    assert isinstance(second, Command) and second.index == 1
+
+
 def test_non_pointer_lines_pass_through():
     t = one('type "Jev"\n', 872, 576)
     assert t.raw == 'type "Jev"' and t.source is None
@@ -126,6 +187,23 @@ def test_provider_conventions():
         coordinate_space(gem, "percent")
 
 
+@pytest.mark.parametrize(
+    "spec,space",
+    [
+        ("ollama:qwen3-vl:4b-instruct", NORM1000),
+        ("lmstudio:Qwen/Qwen3-VL-8B-Instruct-GGUF", NORM1000),
+        ("openrouter:qwen/qwen3-vl-32b-instruct", NORM1000),
+        ("ollama:qwen2.5vl:7b", PIXELS),
+        ("ollama:qwen3:4b", PIXELS),
+        ("vllm:Qwen3-VL/custom-pixel-model", PIXELS),
+    ],
+)
+def test_qwen_coordinate_space_follows_the_model(spec, space):
+    provider = get_provider(spec, Config())
+    assert coordinate_space(provider, "auto") == space
+    assert coordinate_space(provider, "pixels") == PIXELS
+
+
 def test_prompt_names_the_grid_only_for_grid_models():
     assert "0-1000 grid" in system_prompt(NORM1000)
     assert "pixels in the attached screenshot" in system_prompt(PIXELS)
@@ -157,7 +235,7 @@ def run_brain(w, h, scripts):
         decider=decider,
         ring=ring,
         executor=Executor(DryRunBackend(), clock, ks),
-        gate=SafetyGate(decider),
+        gate=SafetyGate(decider, platform="macos"),
         clock=clock,
         killswitch=ks,
         config=BrainConfig(max_turns=2),

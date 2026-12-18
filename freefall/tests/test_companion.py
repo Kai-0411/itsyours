@@ -68,9 +68,17 @@ def test_memory_hint_is_capped_and_marked():
     assert "<<<x" not in forged and "I use Arc" in forged
 
 
+# The client reports a text field in focus: typing a space there presses no
+# button. Without a report, a space or line break asks (the focused element
+# could be a button).
+FIELD_FOCUS = dict(held=[], frontmost_app=None, pointer=dict(x=1, y=1), ax_focus=dict(role="AXTextArea", title="Notes"))
+
+
 def test_insert_types_through_the_gate_in_dry_run():
-    async def run():
+    async def run(focus):
         async with client() as (ws, s):
+            if focus:
+                await send(ws, "client.state", **FIELD_FOCUS)
             await send(ws, "answer.insert", text="The meeting is at 3 pm.\nBring the slides.")
             await until(ws, "computer.safety.started")
             await until(ws, "computer.safety.finished")
@@ -78,9 +86,14 @@ def test_insert_types_through_the_gate_in_dry_run():
             assert c["mode"] == "dry-run"
             assert c["line"] == 'type "The meeting is at 3 pm. Bring the slides."'
             await ack(ws, c)
-            assert await s.job == [c["line"] + " (ok)"]
+            return await s.job, c["line"]
 
-    asyncio.run(run())
+    job, line = asyncio.run(run(focus=True))
+    assert job == [line + " (ok)"]
+    # With no focus report the spaces could press a focused button, so the
+    # gate would ask (tests/test_gate_round3.py, F4).
+    job, line = asyncio.run(run(focus=False))
+    assert job == [line + " (ok, would ask user)"]
 
 
 def test_insert_dangerous_text_is_blocked_by_the_gate():
@@ -101,7 +114,7 @@ def test_insert_dangerous_text_is_blocked_by_the_gate():
 def test_insert_waits_for_the_user_when_the_gate_asks(monkeypatch):
     from freefall.safety.gate import SafetyGate, Verdict
 
-    async def risky(self, cmd, frame=None, context="", under=""):
+    async def risky(self, cmd, frame=None, context="", under="", targets=(), held=(), app=None):
         return Verdict("confirm", "risk 0.90 >= 0.6", 0.9)
 
     monkeypatch.setattr(SafetyGate, "assess", risky)
@@ -126,6 +139,7 @@ def test_insert_strips_control_and_format_characters():
 
     async def run():
         async with client() as (ws, s):
+            await send(ws, "client.state", **FIELD_FOCUS)
             await send(ws, "answer.insert", text="\u202eHello\u200b there\x1b")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["line"] == 'type "Hello there"'
@@ -223,16 +237,21 @@ def test_private_mode_insert_types_only_into_the_shared_app():
             assert "only into the shared app" in err["message"]
             assert s.job is None or s.job.done()
             # The shared app is frontmost: it goes through the gate and down as usual.
-            await send(ws, "client.state", held=[], frontmost_app="Notes")
+            # A text field has focus (the spaces in the answer press nothing).
+            await send(ws, "client.state", **dict(FIELD_FOCUS, frontmost_app="Notes"))
             await send(ws, "answer.insert", text="Meet at 3 pm.")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "drive" and c["line"] == 'type "Meet at 3 pm."'
             await ack(ws, c)
             assert await s.job == [c["line"] + " (ok)"]
             # Background: the client types into the shared app's process alone,
-            # so no frontmost check is needed.
+            # so no frontmost check is needed. Typing may have moved focus, so
+            # the next focus report counts only once read after that command
+            # (after_cmd) and arrived 1.2 s after it ran.
             s.mode = "background"
-            await send(ws, "client.state", held=[], frontmost_app=None)
+            await asyncio.sleep(1.25)
+            focus = dict(FIELD_FOCUS["ax_focus"], after_cmd=c["cmd_id"])
+            await send(ws, "client.state", **dict(FIELD_FOCUS, ax_focus=focus))
             await send(ws, "answer.insert", text="Meet at 4 pm.")
             c = (await until(ws, "computer.commands"))["cmds"][0]
             assert c["mode"] == "background"

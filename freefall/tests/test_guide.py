@@ -33,6 +33,14 @@ from freefall.types import Frame
 
 from test_elements import FIELD, RESULT, SEARCH, SEND, W, H, client, payload, table
 from test_server import frame, send, until
+from brain_host import as_brain_host
+
+
+@pytest.fixture(autouse=True)
+def _mac_brain(monkeypatch):
+    # The gates in this file name macOS: the brain reads key names like a Mac
+    # on every runner (tests/conftest.py).
+    as_brain_host(monkeypatch, "macos")
 
 
 # ----------------------------------------------------------------- grammar
@@ -183,7 +191,7 @@ def guide_brain(script, elements=None):
         decider=None,
         ring=ring,
         executor=rec,
-        gate=SafetyGate(None),
+        gate=SafetyGate(None, platform="macos"),
         clock=SessionClock(),
         printer=lambda _: None,
         elements=Elements() if elements else None,
@@ -300,7 +308,7 @@ def test_where_do_i_search_points_at_the_search_field(monkeypatch):
                 FIELD["x"] + FIELD["w"] // 2,
                 FIELD["y"] + FIELD["h"] // 2,
             )
-            assert s.acted == []  # nothing acting was acknowledged
+            assert not s.acted  # nothing acting was acknowledged
 
             await send(ws, "input.text.append", text="and then?")
             for _ in range(2):
@@ -330,7 +338,7 @@ def test_instant_commands_are_refused_in_guide(target):
                 await asyncio.wait_for(s.job, 2)
                 note = s.tasks.notes(s.tasks.list()[-1].id)[-1]
                 assert verb in note and "refused: guide mode never acts" in note, note
-            assert s.acted == [] and s.last_scroll is None
+            assert not s.acted and s.last_scroll is None
 
     asyncio.run(run())
 
@@ -340,7 +348,7 @@ def test_guide_refuses_open_lines_from_act():
         async with client(mode="guide") as (ws, s):
             out = await s.call("act", lines=['open "Safari"', "scroll 10 10 0 40"])
             assert out == ['open "Safari" (refused: guide mode never acts)']  # the batch stops at the first refusal
-            assert s.acted == []
+            assert not s.acted
 
     asyncio.run(run())
 
@@ -358,7 +366,7 @@ def test_confirmations_off_cannot_let_guide_act():
             for line in ("click 10 10", "press cmd+delete", 'type "hi"'):
                 out = await s.call("act", lines=[line])
                 assert out == [f"{line} (refused: guide mode never acts)"], out
-            assert s.acted == []
+            assert not s.acted
 
     asyncio.run(run())
 
