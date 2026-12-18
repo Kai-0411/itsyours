@@ -40,6 +40,7 @@ from typing import Any, Union
 
 from . import draw
 from .act.keys import MODIFIERS, normalize_key, parse_combo
+from .open_links import link_error
 
 # Every drawing verb (draw.py); the `ink ` prefix takes any of them.
 INK_VERBS = draw.DRAW_VERBS
@@ -86,6 +87,13 @@ VERB_ALIASES = {
 ELEMENT_VERBS = {"el_press", "el_type", "el_focus"}
 MUTATING = {"click", "double", "drag", "type", "press", "hold", "scroll", "open", "copy"} | ELEMENT_VERBS
 POINTER = {"move", "click", "double", "drag", "scroll", "inspect"}
+# Mouse drawing in one turn, enforced by the brain where lines run (not only
+# said in the prompt): at most this many strokes (a `drag` line, or a `hold
+# mouse` ... `release mouse` path), and at most this many `move` points while
+# the button is held. Past either, the rest of the turn is skipped (a release
+# that lets go of a held button still runs) and the model goes on next turn.
+MAX_STROKES_PER_TURN = 6
+MAX_STROKE_POINTS = 40
 # Rectangles of the screenshot: X Y W H.
 RECT_VERBS = {"inspect", "highlight", "copy"}
 # Guide mode shows, it never acts: `point X Y` (point_at), `point #N`
@@ -116,9 +124,13 @@ def quote(text: str) -> str:
     return f'"{s}"'
 
 
+NAME_KEYS = ("title", "label", "placeholder", "help", "id")
+
+
 def element_name(el: dict) -> str:
-    """The element's visible name: title, label, placeholder, then id."""
-    for k in ("title", "label", "placeholder", "id"):
+    """The element's visible name: title, label, placeholder, help (tooltip),
+    then id."""
+    for k in NAME_KEYS:
         v = el.get(k)
         if isinstance(v, str) and v.strip():
             return v.strip()
@@ -131,15 +143,46 @@ def element_role(el: dict) -> str:
     return (r[2:] if r.startswith("AX") else r).lower() or "element"
 
 
+def element_describe(el: dict) -> str:
+    """`button "Send"`; an unnamed element by its nearest named ancestor
+    (`button in "Message actions"`). Untrusted app text, name capped at 80."""
+    name = element_name(el)
+    if name:
+        return f"{element_role(el)} {quote(name[:80])}"
+    ancestor = el.get("ancestor")
+    if isinstance(ancestor, str) and ancestor.strip():
+        return f"{element_role(el)} in {quote(ancestor.strip()[:80])}"
+    return element_role(el)
+
+
+def element_names(el: dict) -> list[str]:
+    """Every name the element goes by, for the safety gate's name floor: all
+    of title, label, placeholder, help and id (an icon button titled "🗑"
+    may have id "delete-button"), and the nearest named ancestor when the
+    element has no name of its own."""
+    out = [v.strip() for k in NAME_KEYS if isinstance(v := el.get(k), str) and v.strip()]
+    if not out and isinstance(a := el.get("ancestor"), str) and a.strip():
+        out.append(a.strip())
+    return out
+
+
+def element_dialog(el: dict) -> str:
+    """The title and text of the dialog, sheet or alert the element
+    sits in (`Delete "Report 12"? This cannot be undone.`), or ""."""
+    d = el.get("dialog")
+    return d.strip() if isinstance(d, str) else ""
+
+
+def command_element(cmd: "Command") -> dict | None:
+    return cmd.args.get("element") if cmd.verb in ELEMENT_REF_VERBS else None
+
+
 def element_text(cmd: "Command") -> str:
     """What an element id stands for: `button "Send"` (name capped at 80
     characters), or "" for other commands. Role and name come from the
     target app, so callers treat this as untrusted app text."""
-    el = cmd.args.get("element") if cmd.verb in ELEMENT_REF_VERBS else None
-    if not el:
-        return ""
-    name = element_name(el)
-    return f"{element_role(el)}{' ' + quote(name[:80]) if name else ''}"
+    el = command_element(cmd)
+    return element_describe(el) if el else ""
 
 
 def describe_command(cmd: "Command") -> str:
@@ -386,8 +429,11 @@ def parse_line(
             return bad(f"type text longer than {MAX_TYPE_CHARS} chars")
         if verb == "point" and not (text.strip() and len(text) <= MAX_POINT_CHARS and text.isprintable()):
             return bad(f"point needs one short instruction (1-{MAX_POINT_CHARS} printable chars)")
-        if verb == "open" and not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
-            return bad(f"open needs an app or folder name (1-{MAX_OPEN_CHARS} printable chars)")
+        if verb == "open":
+            if not (text.strip() and len(text) <= MAX_OPEN_CHARS and text.isprintable()):
+                return bad(f"open needs an app, folder or link (1-{MAX_OPEN_CHARS} printable chars)")
+            if error := link_error(text):
+                return bad(error)
         return Command(verb, {"text": text}, raw, index)
 
     tokens = [t for t in re.split(r"[\s,]+", rest) if t]
@@ -510,7 +556,7 @@ def parse_line(
 # --------------------------------------------------------------- coordinates
 # How a model writes X and Y. "pixels": screenshot pixels (the grammar's
 # native space). "norm1000": a 0-1000 grid over the screenshot, x then y,
-# which Gemini models use whatever the prompt says. Lines in "norm1000" are
+# used by Gemini and Qwen3-VL. Lines in "norm1000" are
 # validated on the grid, then converted to the frame's pixels (the whole
 # display or the app crop, whichever the frame is) and rewritten, so the
 # safety gate, the logs and the client only ever see pixels.
@@ -555,7 +601,7 @@ def format_command(cmd: Command) -> str:
     return cmd.raw
 
 
-def grid_to_frame(cmd: Command, width: int, height: int) -> Command:
+def grid_to_frame(cmd: Command, width: int, height: int) -> Parsed:
     """Convert a command written on the 0-1000 grid to frame pixels.
 
     Points, inspect and highlight sizes are scaled; a circle's radius is
@@ -661,4 +707,14 @@ def coordinate_space(provider, override: str | None = None) -> str:
 
 def model_space(model: str) -> str:
     """Convention by model id, for adapters that serve many vendors' models."""
-    return NORM1000 if "gemini" in model.lower() else PIXELS
+    model = model.lower()
+    # Qwen3-VL, Qwen3.5 and Holo3 (H Company's Qwen3.5 fine-tune, e.g.
+    # holo-3.1) point on a 0-1000 grid. Qwen2.5-VL uses pixels.
+    name = model.rsplit("/", 1)[-1]
+    if re.match(r"(?:qwen3-vl|qwen3\.5|holo-?3(?:\.\d+)?)(?:$|[:-])", name):
+        return NORM1000
+    # Outskill fix: NVIDIA Nemotron vision models also answer on a 0-1000 grid.
+    # Measured 17 Dec 2026: read as pixels they hit the right inbox row 0/15 times, on the grid 15/15.
+    if name.startswith("nemotron"):
+        return NORM1000
+    return NORM1000 if "gemini" in model else PIXELS

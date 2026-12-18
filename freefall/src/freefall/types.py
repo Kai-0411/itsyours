@@ -49,6 +49,9 @@ class Frame:
     diff: float = 0.0  # change score vs previous kept frame (0..255)
     label: str = ""  # e.g. "screen 1 of 2 (cursor here)"
     meta: dict[str, Any] = field(default_factory=dict)
+    # Outskill fix (18 Dec 2026): text the providers put right before this image in a request of
+    # several (the motion clip, brain/motion.py), so the model knows which image is which.
+    caption: str = ""
 
     @property
     def mime(self) -> str:

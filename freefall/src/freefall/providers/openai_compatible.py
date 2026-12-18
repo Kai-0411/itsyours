@@ -3,12 +3,14 @@ server that speaks /v1/chat/completions. OpenRouter subclasses this."""
 
 from __future__ import annotations
 
+import asyncio
+import time
 from typing import AsyncIterator, Sequence
 from urllib.parse import urlsplit
 
 from ..commands import model_space
 from ..config import _is_loopback
-from ..redact import redact
+from ..redact import redact_provider_text
 from ._http import sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec
 
@@ -19,6 +21,23 @@ OLLAMA_PORT = 11434
 # whichever this Ollama version reads takes effect.
 OLLAMA_THINK_OFF = {"reasoning_effort": "none", "think": False}
 
+# Outskill fix: NVIDIA's free API allows about 40 requests a minute. A fast model (about 1.1 s per
+# turn) goes over that in non-stop play, and a second 429 in one turn ends the run (base.py BLIP_*),
+# so requests to NVIDIA are spaced at least this far apart. 60 s / 40 = 1.5 s, plus a margin.
+PACED_VENDORS = {"nvidia": 1.55}
+_LAST_REQUEST: dict[str, float] = {}
+
+
+async def pace(vendor: str) -> None:
+    """Wait until `vendor`'s minimum gap since its last request has passed (no-op for others)."""
+    gap = PACED_VENDORS.get(vendor, 0.0)
+    if gap <= 0:
+        return
+    wait = _LAST_REQUEST.get(vendor, float("-inf")) + gap - time.monotonic()
+    if wait > 0:
+        await asyncio.sleep(wait)
+    _LAST_REQUEST[vendor] = time.monotonic()
+
 
 def build_payload(model: str, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
     out: list[dict] = [{"role": m.role, "content": m.content} for m in messages]
@@ -26,7 +45,11 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
         if not out or out[-1]["role"] != "user":
             out.append({"role": "user", "content": ""})
         text = out[-1]["content"]
-        parts: list[dict] = [{"type": "image_url", "image_url": {"url": f.data_url()}} for f in images]
+        parts: list[dict] = []
+        for f in images:
+            if f.caption:  # Outskill fix (18 Dec 2026): names each image of a motion clip
+                parts.append({"type": "text", "text": f.caption})
+            parts.append({"type": "image_url", "image_url": {"url": f.data_url()}})
         if text:
             parts.append({"type": "text", "text": text})
         out[-1]["content"] = parts
@@ -46,20 +69,27 @@ class OpenAICompatibleProvider:
     vendor = "openai-compatible"
 
     def __init__(
-        self, model: str, api_key: str | None, base_url: str, vendor: str | None = None, think_off: bool = False
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        vendor: str | None = None,
+        think_off: bool = False,
+        reasoning_effort: str = "",
     ):
         if vendor:
             self.vendor = vendor
         # Ollama thinking models spend seconds thinking before the first
         # command line; off unless config keeps it on (is_ollama, create).
         self.think_off = think_off
+        # Config reasoning_effort, only from create() below: the OpenRouter,
+        # DeepSeek and Vercel subclasses build their own and never send it.
+        self.reasoning_effort = reasoning_effort.strip()
         self.model = model
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
         self.timing = StreamTiming()
-        # One endpoint, many vendors' models: Gemini models (e.g. OpenRouter's
-        # google/gemini-*) point on a 0-1000 grid, the rest in pixels.
         self.coordinate_space = model_space(model)
 
     def headers(self) -> dict[str, str]:
@@ -72,6 +102,8 @@ class OpenAICompatibleProvider:
         p = build_payload(self.model, messages, images, max_tokens)
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
+        elif self.reasoning_effort:
+            p["reasoning_effort"] = self.reasoning_effort
         return p
 
     async def stream(
@@ -84,6 +116,7 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         if not self.base_url:
             raise ProviderError(f"no base URL for {self.vendor}")
+        await pace(self.vendor)  # Outskill fix: stay under NVIDIA's ~40 requests a minute
         self.timing = StreamTiming()
         async for ev in sse_json(
             f"{self.base_url}/chat/completions",
@@ -91,16 +124,19 @@ class OpenAICompatibleProvider:
             payload=self.payload(messages, images, max_tokens),
             timing=self.timing,
             base_url=self.base_url,
+            model_spec=self.name,
         ):
             if "error" in ev:
                 err = ev["error"]
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                raise ProviderError(f"{self.vendor} error: {redact(msg)[:200]}")
+                raise ProviderError(f"{self.vendor} error: {redact_provider_text(msg)[:200]}")
             for choice in ev.get("choices") or []:
                 text = (choice.get("delta") or {}).get("content")
                 if text:
                     self.timing.mark_token()
                     yield text
+                if choice.get("finish_reason") == "length":
+                    self.timing.truncated = True
             usage = ev.get("usage")
             if usage:
                 self.timing.input_tokens = usage.get("prompt_tokens")
@@ -123,4 +159,13 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
     key_vendor = vendor if vendor in config.key_envs else "openai-compatible"
     base_url = config.base_url(vendor)
     think_off = is_ollama(vendor, base_url) and not config.ollama_think(model)
-    return OpenAICompatibleProvider(model, config.api_key(key_vendor), base_url, vendor=vendor, think_off=think_off)
+    return OpenAICompatibleProvider(
+        model,
+        config.api_key(key_vendor),
+        base_url,
+        vendor=vendor,
+        think_off=think_off,
+        # Outskill fix: NVIDIA models spend the whole reply on hidden reasoning and write no
+        # command unless it is turned off (17 Dec 2026: 0 moves without it, 6 per turn with it).
+        reasoning_effort=config.reasoning_effort or ("none" if vendor == "nvidia" else ""),
+    )
