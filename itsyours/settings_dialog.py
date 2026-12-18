@@ -80,7 +80,7 @@ class SettingsDialog(QDialog):
 
     def __init__(self, settings: AppSettings, vault: KeyVault, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Freefall Settings")
+        self.setWindowTitle("ItsYours Settings")
         self.resize(700, 520)
         self._settings = settings
         self._vault = vault
@@ -175,7 +175,7 @@ class SettingsDialog(QDialog):
         self.follow_cursor_cb.toggled.connect(self._emit_settings)
         form.addRow("", self.follow_cursor_cb)
 
-        self.drawing_on_cb = QCheckBox("Let Freefall draw highlights, arrows and cards")
+        self.drawing_on_cb = QCheckBox("Let ItsYours draw highlights, arrows and cards")
         self.drawing_on_cb.toggled.connect(self._emit_settings)
         form.addRow("Drawings", self.drawing_on_cb)
 
@@ -239,11 +239,25 @@ class SettingsDialog(QDialog):
 
         self.model_edit = QLineEdit()
         self.model_edit.editingFinished.connect(self._emit_settings)
-        form.addRow("Model ID", self.model_edit)
+        form.addRow("Model ID (Text box)", self.model_edit)
+
+        self.ptt_stt_combo = QComboBox()
+        self.ptt_stt_combo.setEditable(True)
+        self.ptt_stt_combo.addItems(
+            ["auto", "gemini:gemini-3.5-flash-lite", "openai:gpt-4o-mini-transcribe", "deepseek:asr"]
+        )
+        self.ptt_stt_combo.currentTextChanged.connect(self._emit_settings)
+        form.addRow("Push-to-Talk (Ctrl+Shift+Space)", self.ptt_stt_combo)
 
         self.live_provider_edit = QLineEdit()
         self.live_provider_edit.editingFinished.connect(self._emit_settings)
-        form.addRow("Live Voice model", self.live_provider_edit)
+        form.addRow("Live Voice model (Live toggle)", self.live_provider_edit)
+
+        self.decider_combo = QComboBox()
+        self.decider_combo.setEditable(True)
+        self.decider_combo.addItems(["local", "gemini:gemini-decision-2", "openai:gpt-6-luna"])
+        self.decider_combo.currentTextChanged.connect(self._emit_settings)
+        form.addRow("Decider (safety/checks)", self.decider_combo)
 
         self.provider_hint_lbl = QLabel()
         self.provider_hint_lbl.setWordWrap(True)
@@ -299,9 +313,14 @@ class SettingsDialog(QDialog):
         form = QFormLayout(w)
         form.setSpacing(10)
 
+        self.confirm_combo = QComboBox()
+        self.confirm_combo.addItems(["strict", "balanced", "light"])
+        self.confirm_combo.currentTextChanged.connect(self._emit_settings)
+        form.addRow("Confirmations", self.confirm_combo)
+
         self.confirm_risky_cb = QCheckBox("Ask before sending, deleting, paying or entering credentials")
         self.confirm_risky_cb.toggled.connect(self._emit_settings)
-        form.addRow("Confirmations", self.confirm_risky_cb)
+        form.addRow("", self.confirm_risky_cb)
 
         self.countdown_spin = QSpinBox()
         self.countdown_spin.setRange(1, 10)
@@ -357,7 +376,7 @@ class SettingsDialog(QDialog):
         self.private_app_combo.currentTextChanged.connect(self._emit_settings)
         form.addRow("Target app (Private)", self.private_app_combo)
 
-        self.see_freefall_cb = QCheckBox("Let the model see Freefall UI (popover & overlay)")
+        self.see_freefall_cb = QCheckBox("Show ItsYours in screenshots and model frames")
         self.see_freefall_cb.toggled.connect(self._emit_settings)
         form.addRow("Capture filter", self.see_freefall_cb)
 
@@ -421,10 +440,13 @@ class SettingsDialog(QDialog):
             self.auto_brain_cb.setChecked(s.auto_start_brain)
             self.provider_combo.setCurrentText(provider_for(s.provider).name)
             self.model_edit.setText(s.model)
+            self.ptt_stt_combo.setCurrentText(s.stt_model or "auto")
             self.live_provider_edit.setText(s.live_provider)
+            self.decider_combo.setCurrentText(s.decider or "local")
             self.provider_hint_lbl.setText(provider_for(s.provider).key_hint)
             self._refresh_key_status()
 
+            self.confirm_combo.setCurrentText(getattr(s, "confirm_level", "balanced") or ("balanced" if s.confirm_risky else "light"))
             self.confirm_risky_cb.setChecked(s.confirm_risky)
             self.countdown_spin.setValue(s.countdown)
             self.drive_consent_cb.setChecked(s.drive_consent)
@@ -451,10 +473,11 @@ class SettingsDialog(QDialog):
             auto_start_brain=self.auto_brain_cb.isChecked(),
             provider=self.provider_combo.currentText(),
             model=self.model_edit.text().strip() or provider_for(self.provider_combo.currentText()).default_model,
-            live_provider=self.live_provider_edit.text().strip() or "gemini-live:gemini-4-live",
-            decider=self._settings.decider,
+            live_provider=self.live_provider_edit.text().strip() or "gemini-live:gemini-live-1",
+            decider=self.decider_combo.currentText().strip() or "local",
             drive_consent=self.drive_consent_cb.isChecked(),
-            confirm_risky=self.confirm_risky_cb.isChecked(),
+            confirm_risky=(self.confirm_combo.currentText() != "light") and self.confirm_risky_cb.isChecked(),
+            confirm_level=self.confirm_combo.currentText(),
             countdown=int(self.countdown_spin.value()),
             show_buddy=self.show_buddy_cb.isChecked(),
             follow_cursor=self.follow_cursor_cb.isChecked(),
@@ -468,6 +491,7 @@ class SettingsDialog(QDialog):
             talk_shortcut=self.talk_shortcut_edit.text().strip() or "Ctrl+Shift+Space",
             stop_shortcut="Esc Esc",
             voice_local=self.voice_local_cb.isChecked(),
+            stt_model="" if self.ptt_stt_combo.currentText().strip().lower() in ("", "auto") else self.ptt_stt_combo.currentText().strip(),
             voice_language=str(self.lang_combo.currentData() or ""),
             speak_replies=self.speak_replies_cb.isChecked(),
             microphone_name=str(self.mic_combo.currentData() or ""),
@@ -573,9 +597,16 @@ class SettingsDialog(QDialog):
                 border-right: 1px solid rgba({pal.ink.red()},{pal.ink.green()},{pal.ink.blue()},25);
                 padding: 8px 6px;
                 color: {pal.ink.name()};
+                outline: 0;
             }}
             QListWidget#Sidebar::item {{ padding: 7px 10px; border-radius: 6px; }}
-            QListWidget#Sidebar::item:selected {{ background: {pal.canopy_soft.name()}; color: {pal.canopy.name()}; font-weight: 600; }}
+            QListWidget#Sidebar::item:selected,
+            QListWidget#Sidebar::item:selected:active,
+            QListWidget#Sidebar::item:selected:!active {{
+                background: {pal.canopy.name()};
+                color: #FFFFFF;
+                font-weight: 600;
+            }}
             QLabel {{ color: {pal.ink.name()}; font-size: 12.5px; }}
             QLabel#PaneTitle {{ font-size: 16px; font-weight: 600; }}
             QLabel#MutedNote {{ color: {pal.ink2.name()}; font-size: 11.5px; }}

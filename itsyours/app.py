@@ -50,25 +50,58 @@ def make_tray_icon(state: BuddyState = BuddyState.IDLE) -> QIcon:
     return QIcon(pm)
 
 
+_TTS_LOCK = threading.Lock()
+
+
 def _speak_windows_tts(text: str) -> None:
     if sys.platform != "win32" or not text.strip():
         return
 
     def run() -> None:
-        try:
-            import comtypes
-            import comtypes.client
-
-            comtypes.CoInitialize()
+        with _TTS_LOCK:
             try:
-                voice = comtypes.client.CreateObject("SAPI.SpVoice")
-                voice.Speak(text)
-            finally:
-                comtypes.CoUninitialize()
-        except Exception:
-            pass
+                import comtypes
+                import comtypes.client
+
+                comtypes.CoInitialize()
+                try:
+                    voice = comtypes.client.CreateObject("SAPI.SpVoice")
+                    voice.Speak(text)
+                finally:
+                    comtypes.CoUninitialize()
+            except Exception:
+                pass
 
     threading.Thread(target=run, name="itsyours-tts", daemon=True).start()
+
+
+def _foreground_window_label() -> str:
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        n = user32.GetWindowTextW(hwnd, buf, 256)
+        title = buf.value[:n].strip() if n > 0 else ""
+        if len(title) > 36:
+            title = title[:33].rstrip() + "..."
+        return title
+    except Exception:
+        return ""
+
+
+def _format_confirm_summary(summary: str) -> str:
+    marker = "(the focused element is unknown)"
+    if marker not in summary:
+        return summary
+    win = _foreground_window_label()
+    repl = f"(in {win} — no label)" if win else "(active window — no label)"
+    return summary.replace(marker, repl)
 
 
 def _describe_step_line(line: str, ok: bool, via: str) -> str:
@@ -93,6 +126,14 @@ class AppController(QObject):
         self.store.vault.import_dotenv(default_freefall_env_path())
         self.settings = self.store.load_settings()
         self.history: list[TaskRecord] = self.store.load_history()
+        stale = [t for t in self.history if t.state == "active"]
+        if stale:
+            now = time.time()
+            for t in stale:
+                t.state = "stopped"
+                if t.ended is None:
+                    t.ended = now
+            self.store.save_history(self.history)
 
         self.overlay = OverlayController()
         self.overlay.model.visible = self.settings.show_buddy
@@ -112,12 +153,13 @@ class AppController(QObject):
         self.signals = SessionSignals()
         self.session: ClientSession | None = None
         self._current_answer: str | None = None
+        self._last_spoken_at: float = 0.0
         self._listening_ptt = False
         self._hotkey_down = False
         self._hotkey_vks = parse_hotkey_vks(self.settings.talk_shortcut)
 
         self._tray = QSystemTrayIcon(make_tray_icon(BuddyState.IDLE), self)
-        self._tray.setToolTip("Freefall — Ready")
+        self._tray.setToolTip("ItsYours — Ready")
         self._build_tray_menu()
         self._wire_signals()
         self._refresh_ui()
@@ -132,12 +174,21 @@ class AppController(QObject):
         self._tray.show()
         self.floating_icon.anchor_near_tray()
         self.floating_icon.show()
+        self._topmost_timer = QTimer(self)
+        self._topmost_timer.setInterval(1000)
+        self._topmost_timer.timeout.connect(self._keep_floating_topmost)
+        self._topmost_timer.start()
         if auto_connect:
             QTimer.singleShot(150, self.connect_brain)
 
+    def _keep_floating_topmost(self) -> None:
+        self.floating_icon.ensure_topmost()
+        if self.popover.isVisible():
+            self.popover.ensure_topmost()
+
     def _build_tray_menu(self) -> None:
         menu = QMenu()
-        open_act = QAction("Open Freefall", menu)
+        open_act = QAction("Open ItsYours", menu)
         open_act.triggered.connect(self.toggle_popover)
         menu.addAction(open_act)
 
@@ -174,11 +225,14 @@ class AppController(QObject):
         if app_inst is not None:
             app_inst.applicationStateChanged.connect(
                 lambda state: self.popover.hide()
-                if state != Qt.ApplicationState.ApplicationActive and self.popover.isVisible()
+                if state != Qt.ApplicationState.ApplicationActive
+                and self.popover.isVisible()
+                and not self.popover.in_show_grace()
                 else None
             )
         self.popover.mic_toggled.connect(self._on_mic_toggled)
         self.popover.live_toggled.connect(self._on_live_toggled)
+        self.popover.capture_visibility_toggled.connect(self._on_capture_visibility_toggled)
         self.popover.mode_selected.connect(self._on_mode_selected)
         self.popover.stop_clicked.connect(self._on_stop)
         self.popover.retry_clicked.connect(self.connect_brain)
@@ -219,8 +273,8 @@ class AppController(QObject):
             self.toggle_popover()
 
     def show_popover(self) -> None:
-        self.popover.anchor_near_tray()
         self.popover.show()
+        self.popover.anchor_near_tray()
         self.popover.raise_()
         self.popover.activateWindow()
         self.popover.ask_input.setFocus()
@@ -233,9 +287,12 @@ class AppController(QObject):
 
     def open_settings(self, pane: str = "General") -> None:
         if self.settings_dlg is None:
-            self.settings_dlg = SettingsDialog(self.settings, self.store.vault)
-            self.settings_dlg.settings_changed.connect(self._on_settings_updated)
-            self.settings_dlg.keys_changed.connect(self._on_keys_updated)
+            dlg = SettingsDialog(self.settings, self.store.vault)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.settings_changed.connect(self._on_settings_updated)
+            dlg.keys_changed.connect(self._on_keys_updated)
+            dlg.destroyed.connect(lambda _obj=None: setattr(self, "settings_dlg", None))
+            self.settings_dlg = dlg
         else:
             self.settings_dlg.load_from(self.settings)
         self.settings_dlg.select_pane(pane)
@@ -245,8 +302,11 @@ class AppController(QObject):
 
     def open_history(self) -> None:
         if self.history_dlg is None:
-            self.history_dlg = HistoryDialog(self.history)
-            self.history_dlg.replay_requested.connect(self._on_replay)
+            dlg = HistoryDialog(self.history)
+            dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            dlg.replay_requested.connect(self._on_replay)
+            dlg.destroyed.connect(lambda _obj=None: setattr(self, "history_dlg", None))
+            self.history_dlg = dlg
         else:
             self.history_dlg.set_tasks(self.history)
         self.history_dlg.show()
@@ -266,6 +326,7 @@ class AppController(QObject):
             self.settings,
             overlay=self.overlay,
             signals=self.signals,
+            owner_token=self.brain.owner_token,
         )
         self.session.start()
 
@@ -300,6 +361,8 @@ class AppController(QObject):
             old.provider != new_settings.provider
             or old.model != new_settings.model
             or old.live_provider != new_settings.live_provider
+            or old.decider != new_settings.decider
+            or old.stt_model != new_settings.stt_model
             or old.voice_local != new_settings.voice_local
             or old.voice_language != new_settings.voice_language
             or old.brain_url != new_settings.brain_url
@@ -337,6 +400,12 @@ class AppController(QObject):
     # ------------------------------------------------------------------ User Actions
 
     def _on_ask(self, text: str) -> None:
+        low = text.strip().lower()
+        if low in {"reopen last task", "open last task", "replay last task", "pichla task kholo"}:
+            prev = next((t for t in self.history if t.title.strip()), None)
+            if prev is not None:
+                self._on_replay(prev.title)
+                return
         # In Drive mode, hide the always-on-top popover so invisible-to-model UI never eats desktop clicks.
         if self.settings.effective_mode() == "drive" and self.popover.isVisible():
             self.popover.hide()
@@ -347,8 +416,9 @@ class AppController(QObject):
         self.session.send_text(text)
 
     def _on_replay(self, title: str) -> None:
-        self.settings.mode = "dry-run"
-        self.store.save_settings(self.settings)
+        if not self.settings.drive_consent:
+            self.settings.mode = "dry-run"
+            self.store.save_settings(self.settings)
         self._refresh_ui()
         if self.session and self.session.connected:
             self.session.send_text(title, replay=True)
@@ -416,7 +486,7 @@ class AppController(QObject):
         self.popover.set_connection_status("connected", "", f"Sharing {scope} · {prov}")
         self.popover.set_activity_state(BuddyState.IDLE)
         self._tray.setIcon(make_tray_icon(BuddyState.IDLE))
-        self._tray.setToolTip("Freefall — Ready")
+        self._tray.setToolTip("ItsYours — Ready")
 
     def _on_session_disconnected(self, why: str) -> None:
         self.popover.set_connection_status("unreachable", why or "Brain disconnected")
@@ -431,7 +501,7 @@ class AppController(QObject):
             st = BuddyState.IDLE
         self.popover.set_activity_state(st, detail or st.word)
         self._tray.setIcon(make_tray_icon(st))
-        self._tray.setToolTip(f"Freefall — {st.word or 'Ready'}")
+        self._tray.setToolTip(f"ItsYours — {st.word or 'Ready'}")
 
     def _on_task_updated(self, d: dict[str, Any]) -> None:
         sess_id = self.session.session_id if self.session else ""
@@ -462,10 +532,19 @@ class AppController(QObject):
                 notes=notes,
             )
             self.history.insert(0, existing)
-            del self.history[200:]
+            del self.history[100:]
 
         if state == "done" and self.overlay.model.state != BuddyState.ERROR:
             self.overlay.model.set_state(BuddyState.DONE)
+            if (
+                self.settings.speak_replies
+                and not (self.session and self.session.live_on)
+                and (time.monotonic() - self._last_spoken_at) > 3.0
+            ):
+                spoken = (notes[-1] if notes else "") or (f"Done: {title}" if title else "")
+                if spoken:
+                    self._last_spoken_at = time.monotonic()
+                    _speak_windows_tts(spoken)
         self.store.save_history(self.history)
         active = next((t for t in self.history if t.state == "active"), None)
         self.popover.set_current_task(active)
@@ -521,11 +600,15 @@ class AppController(QObject):
     def _on_say(self, text: str) -> None:
         self.overlay.model.say(text)
         if self.settings.speak_replies and not (self.session and self.session.live_on):
+            self._last_spoken_at = time.monotonic()
             _speak_windows_tts(text)
 
     def _on_answer(self, text: str) -> None:
         self._current_answer = text
         self.popover.set_answer(text)
+        if self.settings.speak_replies and not (self.session and self.session.live_on):
+            self._last_spoken_at = time.monotonic()
+            _speak_windows_tts(text)
 
     def _on_error(self, code: str, message: str) -> None:
         self.overlay.model.show_error(message or code)
@@ -533,7 +616,7 @@ class AppController(QObject):
             self.popover.set_answer(self._current_answer, "Insert failed")
 
     def _on_confirm_request(self, confirm_id: str, summary: str, countdown_s: float) -> None:
-        self.overlay.model.request_confirm(confirm_id, summary, countdown_s)
+        self.overlay.model.request_confirm(confirm_id, _format_confirm_summary(summary), countdown_s)
         self.popover.set_activity_state(BuddyState.WAITING, "Waiting for you")
 
     def _on_ink_draw(self, data: dict[str, Any]) -> None:
@@ -569,6 +652,15 @@ class AppController(QObject):
         self._listening_ptt = on
         self.popover.set_listening(on)
         self._tray.setIcon(make_tray_icon(BuddyState.LISTENING if on else BuddyState.IDLE))
+
+    def _on_capture_visibility_toggled(self, visible: bool) -> None:
+        self.settings.let_model_see_freefall = bool(visible)
+        self.store.save_settings(self.settings)
+        self.overlay.set_visible_to_capture(self.settings.let_model_see_freefall)
+        self.popover.set_visible_to_capture(self.settings.let_model_see_freefall)
+        self.floating_icon.set_visible_to_capture(self.settings.let_model_see_freefall)
+        if self.settings_dlg is not None:
+            self.settings_dlg.load_from(self.settings)
 
     def shutdown(self) -> None:
         self._hotkey_timer.stop()

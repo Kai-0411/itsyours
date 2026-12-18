@@ -54,7 +54,10 @@ KEY_ACCOUNTS: tuple[str, ...] = tuple(
 LANGUAGES: tuple[tuple[str, str], ...] = (
     ("", "Auto-detect"),
     ("en", "English"),
+    ("hinglish", "Hinglish"),
     ("hi", "Hindi"),
+    ("ur", "Urdu"),
+    ("nl", "Dutch"),
     ("es", "Spanish"),
     ("fr", "French"),
     ("de", "German"),
@@ -245,10 +248,11 @@ class AppSettings:
     auto_start_brain: bool = True
     provider: str = "Gemini"
     model: str = "gemini-3.5-flash-lite"
-    live_provider: str = "gemini-live:gemini-4-live"
-    decider: str = "openai:gpt-6-luna"
+    live_provider: str = "gemini-live:gemini-live-1"
+    decider: str = "local"
     drive_consent: bool = False
     confirm_risky: bool = True
+    confirm_level: str = "balanced"  # strict | balanced | light
     countdown: int = 10
     show_buddy: bool = True
     follow_cursor: bool = False
@@ -262,7 +266,8 @@ class AppSettings:
     talk_shortcut: str = "Ctrl+Shift+Space"
     stop_shortcut: str = "Esc Esc"
     voice_local: bool = False
-    voice_language: str = ""
+    stt_model: str = ""  # "" = auto from provider/keys
+    voice_language: str = "en"
     speak_replies: bool = False
     microphone_name: str = ""
     memory_enabled: bool = False

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets as _secrets
 import socket
 import subprocess
 import sys
@@ -12,7 +13,8 @@ from collections import deque
 from pathlib import Path
 from urllib.parse import urlparse
 
-from .settings_store import AppSettings, KeyVault, provider_spec, redact_secrets
+from .settings_store import AppSettings, KeyVault, provider_for, provider_spec, redact_secrets
+from freefall.server import OWNER_TOKEN_ENV
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -62,6 +64,21 @@ def build_child_env(
     return env
 
 
+def stt_spec_for(settings: AppSettings, env: dict[str, str]) -> str:
+    """Pick the speech-to-text backend matching the active provider/keys."""
+    if settings.voice_local:
+        return "whisper-local"
+    custom = (getattr(settings, "stt_model", "") or "").strip()
+    if custom and custom.lower() != "auto":
+        return custom
+    vendor = provider_for(settings.provider).vendor
+    if vendor == "gemini" or (env.get("GEMINI_API_KEY") and not env.get("OPENAI_API_KEY")):
+        return "gemini:gemini-3.5-flash-lite"
+    if vendor == "deepseek" or (env.get("DEEPSEEK_API_KEY") and not env.get("OPENAI_API_KEY")):
+        return "deepseek:asr"
+    return "openai:gpt-4o-mini-transcribe"
+
+
 class BrainRunner:
     """Spawns and stops a local loopback `freefall serve` child process."""
 
@@ -69,6 +86,7 @@ class BrainRunner:
         self.vault = vault
         self._proc: subprocess.Popen[bytes] | None = None
         self._managed_endpoint: tuple[str, int] | None = None
+        self.owner_token: str | None = None
         self._last_fingerprint: tuple[tuple[str, str], ...] = ()
         self._logs: deque[str] = deque(maxlen=200)
         self._lock = threading.Lock()
@@ -109,8 +127,15 @@ class BrainRunner:
     def _spawn(self, host: str, port: int, settings: AppSettings) -> tuple[bool, str | None]:
         self.stop()
         keys = self.vault.all_keys()
+        env = build_child_env(os.environ, keys, settings)
+        self.owner_token = _secrets.token_hex(32)
+        env[OWNER_TOKEN_ENV] = self.owner_token
         spec = provider_spec(settings.provider, settings.model)
-        stt_spec = "whisper-local" if settings.voice_local else "openai:gpt-4o-mini-transcribe"
+        if settings.provider.strip().lower() == "gemini":
+            env["FREEFALL_GROUNDER"] = f"gemini-computer-use:{(settings.model or 'gemini-3.5-flash').strip()}"
+        else:
+            env["FREEFALL_GROUNDER"] = spec
+        stt_spec = stt_spec_for(settings, env)
         cmd = [
             sys.executable,
             "-m",
@@ -129,7 +154,6 @@ class BrainRunner:
         ]
         if settings.voice_language:
             cmd.extend(["--stt-language", settings.voice_language])
-        env = build_child_env(os.environ, keys, settings)
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         try:
             proc = subprocess.Popen(

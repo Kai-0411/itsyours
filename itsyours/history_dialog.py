@@ -74,7 +74,7 @@ class HistoryDialog(QDialog):
 
     def __init__(self, tasks: list[TaskRecord], parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Freefall History")
+        self.setWindowTitle("ItsYours History")
         self.resize(780, 520)
         self._tasks = list(tasks)
         self._filtered: list[TaskRecord] = list(tasks)

@@ -214,6 +214,7 @@ class PopoverWindow(QWidget):
     ask_submitted = Signal(str)
     mic_toggled = Signal()
     live_toggled = Signal(bool)
+    capture_visibility_toggled = Signal(bool)
     mode_selected = Signal(str)
     stop_clicked = Signal()
     retry_clicked = Signal()
@@ -238,6 +239,7 @@ class PopoverWindow(QWidget):
         self._current_mode = "dry-run"
         self._drive_consent = False
         self._deactivated_at = 0.0
+        self._shown_at = 0.0
         self._drag_pos: QPoint | None = None
         self._custom_pos: QPoint | None = None
         self._build_ui()
@@ -263,7 +265,7 @@ class PopoverWindow(QWidget):
         hdr = QHBoxLayout()
         hdr.setSpacing(8)
         hdr.addWidget(DropMarkWidget(16))
-        self.title_lbl = QLabel("Freefall")
+        self.title_lbl = QLabel("ItsYours")
         self.title_lbl.setObjectName("Headline")
         hdr.addWidget(self.title_lbl)
         hdr.addStretch(1)
@@ -347,7 +349,7 @@ class PopoverWindow(QWidget):
         ask_lay.addWidget(self.mic_btn)
         self.ask_input = QLineEdit()
         self.ask_input.setObjectName("AskInput")
-        self.ask_input.setPlaceholderText("Ask Freefall to do something")
+        self.ask_input.setPlaceholderText("Ask ItsYours to do something")
         self.ask_input.returnPressed.connect(self._submit_ask)
         ask_lay.addWidget(self.ask_input, 1)
         root.addWidget(self.ask_box)
@@ -382,6 +384,23 @@ class PopoverWindow(QWidget):
         self.live_switch.toggled.connect(self.live_toggled.emit)
         live_row.addWidget(self.live_switch)
         root.addLayout(live_row)
+
+        # Screenshot visibility toggle
+        vis_row = QHBoxLayout()
+        vis_row.setSpacing(8)
+        vis_title = QLabel("Show in screenshots")
+        vis_title.setObjectName("LabelBold")
+        vis_sub = QLabel("Off hides ItsYours in PrtSc")
+        vis_sub.setObjectName("Caption")
+        vis_col = QVBoxLayout()
+        vis_col.setSpacing(0)
+        vis_col.addWidget(vis_title)
+        vis_col.addWidget(vis_sub)
+        vis_row.addLayout(vis_col, 1)
+        self.capture_switch = CanopySwitch(False)
+        self.capture_switch.toggled.connect(self.capture_visibility_toggled.emit)
+        vis_row.addWidget(self.capture_switch)
+        root.addLayout(vis_row)
 
         # 4-mode segmented control
         self.mode_track = QFrame()
@@ -535,13 +554,19 @@ class PopoverWindow(QWidget):
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
+        self._shown_at = time.monotonic()
         self.set_visible_to_capture(not self._exclude_capture)
 
     def changeEvent(self, event: Any) -> None:
         super().changeEvent(event)
         if event.type() == QEvent.Type.WindowDeactivate and self.isVisible():
+            if self.in_show_grace():
+                return
             self._deactivated_at = time.monotonic()
             self.hide()
+
+    def in_show_grace(self, window_s: float = 0.45) -> bool:
+        return (time.monotonic() - self._shown_at) < window_s
 
     def was_just_deactivated(self, window_s: float = 0.25) -> bool:
         return (time.monotonic() - self._deactivated_at) < window_s
@@ -552,14 +577,59 @@ class PopoverWindow(QWidget):
         if screen is None:
             return
         avail = screen.availableGeometry()
+        w = max(self.width(), self.sizeHint().width(), 360)
+        h = max(self.height(), self.sizeHint().height())
         if self._custom_pos is not None:
-            x = min(max(avail.left() + 8, self._custom_pos.x()), avail.right() - self.width() - 8)
-            y = min(max(avail.top() + 8, self._custom_pos.y()), avail.bottom() - self.height() - 8)
+            x = min(max(avail.left() + 8, self._custom_pos.x()), avail.right() - w - 8)
+            y = min(max(avail.top() + 8, self._custom_pos.y()), avail.bottom() - h - 8)
             self.move(x, y)
             return
-        x = avail.right() - self.width() - 12
-        y = avail.bottom() - self.height() - 64
-        self.move(max(avail.left() + 8, x), max(avail.top() + 8, y))
+        x = min(max(avail.left() + 8, avail.right() - w - 12), avail.right() - w - 8)
+        y = min(max(avail.top() + 8, avail.bottom() - h - 64), avail.bottom() - h - 8)
+        self.move(x, y)
+
+    def _clamp_to_screen(self) -> None:
+        screen = QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        w = max(self.width(), 1)
+        h = max(self.height(), 1)
+        x = min(max(avail.left() + 8, self.x()), avail.right() - w - 8)
+        y = min(max(avail.top() + 8, self.y()), avail.bottom() - h - 8)
+        if x != self.x() or y != self.y():
+            self.move(x, y)
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        if self.isVisible():
+            self._clamp_to_screen()
+
+    def ensure_topmost(self) -> None:
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        from .overlay import _is_system_capture_foreground
+
+        if _is_system_capture_foreground():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetWindowPos(wintypes.HWND(int(self.winId())), wintypes.HWND(-1), 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
 
     def mousePressEvent(self, event: Any) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
@@ -635,6 +705,9 @@ class PopoverWindow(QWidget):
     def apply_settings(self, settings: AppSettings, *, has_key: bool) -> None:
         self._current_mode = settings.effective_mode()
         self._drive_consent = settings.drive_consent
+        self.capture_switch.blockSignals(True)
+        self.capture_switch.setChecked(settings.let_model_see_freefall)
+        self.capture_switch.blockSignals(False)
         self.talk_lbl.setText(f"Hold {settings.talk_shortcut} to talk")
         for key, _title, tip in MODE_INFO:
             btn = self._mode_buttons[key]
@@ -855,8 +928,10 @@ class FloatingIconWindow(QWidget):
             Qt.WindowType.FramelessWindowHint
             | Qt.WindowType.WindowStaysOnTopHint
             | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setFixedSize(42, 42)
         self.setToolTip("ItsYours — Click to open, drag to move")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -870,6 +945,33 @@ class FloatingIconWindow(QWidget):
         if color != self._status_color:
             self._status_color = color
             self.update()
+        self.ensure_topmost()
+
+    def ensure_topmost(self) -> None:
+        if sys.platform != "win32" or not self.isVisible():
+            return
+        from .overlay import _is_system_capture_foreground
+
+        if _is_system_capture_foreground():
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetWindowPos(wintypes.HWND(int(self.winId())), wintypes.HWND(-1), 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
 
     def set_visible_to_capture(self, on: bool) -> None:
         self._exclude_capture = not on
@@ -878,15 +980,7 @@ class FloatingIconWindow(QWidget):
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
         self.set_visible_to_capture(not self._exclude_capture)
-
-    def changeEvent(self, event: Any) -> None:
-        super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowDeactivate and self.isVisible():
-            self._deactivated_at = time.monotonic()
-            self.hide()
-
-    def was_just_deactivated(self, window_s: float = 0.25) -> bool:
-        return (time.monotonic() - self._deactivated_at) < window_s
+        self.ensure_topmost()
 
     def anchor_near_tray(self) -> None:
         screen = QGuiApplication.primaryScreen()

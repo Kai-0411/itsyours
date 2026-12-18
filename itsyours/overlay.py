@@ -142,9 +142,10 @@ class BuddyModel:
         self._raw_mic: float = 0.0
         self.ink: list[InkItem] = []
         self.paused_drawing: bool = False
-        self.visible: bool = True
+        self._visible: bool = True
         self.follow_pointer: bool = True
         self.cursor_speed: str = "normal"
+        self.bounds: QRectF | None = None
 
         self.burst_start: float | None = None
         self.ripple: tuple[QPointF, float] | None = None
@@ -159,6 +160,59 @@ class BuddyModel:
         self.on_stop: Callable[[], None] | None = None
         self.on_confirm: Callable[[str, bool], None] | None = None
         self.on_draw_event: Callable[[str, list[str], str], None] | None = None
+        self.on_wake: Callable[[], None] | None = None
+
+    @property
+    def visible(self) -> bool:
+        return self._visible
+
+    @visible.setter
+    def visible(self, value: bool) -> None:
+        val = bool(value)
+        if val == self._visible:
+            return
+        self._visible = val
+        self._wake()
+
+    def _wake(self) -> None:
+        if self.on_wake is not None:
+            self.on_wake()
+
+    def has_active_visuals(self) -> bool:
+        return (
+            self._visible
+            or self.state != BuddyState.IDLE
+            or self.bubble is not None
+            or self.confirm is not None
+            or bool(self.ink)
+            or self.ripple is not None
+            or self.flight is not None
+            or self.hold_until is not None
+            or self.burst_start is not None
+            or self._trace is not None
+            or self._error_start is not None
+            or self._state_reset is not None
+            or bool(self._landing)
+        )
+
+    def preferred_tick_ms(self) -> int:
+        if (
+            self.state == BuddyState.IDLE
+            and not self.follow_pointer
+            and self.bubble is None
+            and self.confirm is None
+            and not self.ink
+            and self.ripple is None
+            and self.flight is None
+            and self.hold_until is None
+            and self.burst_start is None
+            and self._trace is None
+            and self._error_start is None
+            and self._state_reset is None
+            and not self._landing
+        ):
+            return 100
+        return 16
 
     @staticmethod
     def now() -> float:
@@ -182,15 +236,18 @@ class BuddyModel:
             self.confirm = None
             if self.on_confirm is not None:
                 self.on_confirm(c.confirm_id, False)
+        self._wake()
 
     def show_error(self, text: str) -> None:
         self.set_state(BuddyState.ERROR, text=text[:40])
 
     def say(self, text: str) -> None:
         self.bubble = Bubble(text=text, style="say", start=self.now())
+        self._wake()
 
     def transcript(self, text: str) -> None:
         self.bubble = Bubble(text=text, style="transcript", start=self.now())
+        self._wake()
 
     def request_confirm(self, confirm_id: str, summary: str, countdown_s: float) -> None:
         self.confirm = ConfirmPrompt(
@@ -200,6 +257,7 @@ class BuddyModel:
             start=self.now(),
         )
         self.set_state(BuddyState.WAITING, text="Waiting for you")
+        self._wake()
 
     def answer_confirm(self, approved: bool) -> None:
         c = self.confirm
@@ -237,6 +295,7 @@ class BuddyModel:
                 return False, "draw_limit: too many drawings on screen"
             self.ink.pop(drop_idx)
         self.ink.append(item)
+        self._wake()
         return True, None
 
     def erase_named(self, name: str) -> bool:
@@ -282,6 +341,7 @@ class BuddyModel:
         self.flight = Flight.plan(self.tip, target, t, speed_name=self.cursor_speed)
         if then is not None:
             self._landing.append((self.flight.start_time + self.flight.duration + 0.05, then))
+        self._wake()
 
     def point_to(self, target: QPointF, hold_s: float = GUIDE_INK_SECONDS) -> None:
         self.fly(target)
@@ -300,6 +360,7 @@ class BuddyModel:
 
     def click_ripple(self, point: QPointF) -> None:
         self.ripple = (point, self.now())
+        self._wake()
 
     def advance(self, pointer: QPointF, now: float | None = None) -> None:
         t = self.now() if now is None else now
@@ -377,6 +438,13 @@ class BuddyModel:
             self.scale = 1.0
             self.trail = []
 
+        if self.bounds is not None:
+            b = self.bounds
+            self.tip = QPointF(
+                min(max(b.left() + 12.0, self.tip.x()), b.right() - 42.0),
+                min(max(b.top() + 12.0, self.tip.y()), b.bottom() - 42.0),
+            )
+
         # Idle breath
         self.breath = 0.5 + 0.5 * math.sin(2.0 * math.pi * t / BREATH_PERIOD_S)
 
@@ -426,6 +494,38 @@ class _InteractiveZone:
     item_id: str = ""
 
 
+def _is_system_capture_foreground() -> bool:
+    """True when Windows Snipping Tool or a protected system overlay is active."""
+    if sys.platform != "win32":
+        return False
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return False
+        hproc = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not hproc:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(260)
+            sz = wintypes.DWORD(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                stem = buf.value[: sz.value].rsplit("\\", 1)[-1].rsplit(".", 1)[0].lower()
+                return stem in {"screenclippinghost", "snippingtool", "lockapp", "consent"}
+        finally:
+            kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return False
+
+
 class OverlayWindow(QWidget):
     """Per-screen transparent always-on-top click-through overlay."""
 
@@ -450,7 +550,9 @@ class OverlayWindow(QWidget):
 
     def sync_geometry(self) -> None:
         geo = self.screen_ref.geometry()
-        self.setGeometry(geo)
+        # Keep 1px clear at the bottom so Windows does not treat the topmost
+        # overlay as a full-screen blocker suppressing the auto-hide taskbar.
+        self.setGeometry(geo.adjusted(0, 0, 0, -1))
 
     def showEvent(self, event: Any) -> None:
         super().showEvent(event)
@@ -483,9 +585,31 @@ class OverlayWindow(QWidget):
             else:
                 ex &= ~WS_EX_TRANSPARENT
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex)
+            user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0013)  # HWND_TOPMOST | NOMOVE | NOSIZE | NOACTIVATE
         except Exception:
             pass
         self._apply_capture_affinity()
+
+    def ensure_topmost(self) -> None:
+        if sys.platform != "win32" or not self.isVisible() or _is_system_capture_foreground():
+            return
+        try:
+            from ctypes import wintypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.SetWindowPos.argtypes = [
+                wintypes.HWND,
+                wintypes.HWND,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.SetWindowPos.restype = wintypes.BOOL
+            user32.SetWindowPos(wintypes.HWND(int(self.winId())), wintypes.HWND(-1), 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
 
     def set_click_through(self, on: bool) -> None:
         if on == self._click_through:
@@ -976,10 +1100,26 @@ class OverlayController:
         self._timer = QTimer()
         self._timer.setInterval(16)  # ~60 Hz
         self._timer.timeout.connect(self._tick)
+        self._last_topmost_t: float = 0.0
+        self.model.on_wake = self.wake
+
+    def wake(self) -> None:
+        if not self.windows:
+            return
+        for w in self.windows:
+            w.ensure_topmost()
+        self._last_topmost_t = time.monotonic()
+        if self._timer.interval() != 16:
+            self._timer.setInterval(16)
+        if not self._timer.isActive():
+            self._timer.start()
+            self._tick()
 
     def start(self) -> None:
         self.rebuild_screens()
-        self._timer.start()
+        if self.model.has_active_visuals():
+            self._timer.setInterval(self.model.preferred_tick_ms())
+            self._timer.start()
 
     def stop(self) -> None:
         self._timer.stop()
@@ -993,11 +1133,15 @@ class OverlayController:
             w.hide()
             w.deleteLater()
         self.windows.clear()
+        union = None
         for screen in QGuiApplication.screens():
+            avail = screen.availableGeometry()
+            union = avail if union is None else union.united(avail)
             win = OverlayWindow(screen, self.model)
             win.set_visible_to_capture(self._visible_to_capture)
             win.show()
             self.windows.append(win)
+        self.model.bounds = QRectF(union) if union is not None else None
 
     def set_visible_to_capture(self, on: bool) -> None:
         self._visible_to_capture = on
@@ -1014,6 +1158,17 @@ class OverlayController:
         for w in self.windows:
             w.update_hit_test(ptr)
             w.update()
+        now_m = time.monotonic()
+        if now_m - self._last_topmost_t >= 1.0 and self.model.has_active_visuals():
+            self._last_topmost_t = now_m
+            for w in self.windows:
+                w.ensure_topmost()
+        if not self.model.has_active_visuals():
+            self._timer.stop()
+            return
+        desired = self.model.preferred_tick_ms()
+        if self._timer.interval() != desired:
+            self._timer.setInterval(desired)
 
 
 def build_ink_item_from_command(

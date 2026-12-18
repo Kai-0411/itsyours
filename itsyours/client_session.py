@@ -9,6 +9,7 @@ import json
 import math
 import os
 import queue
+import secrets
 import shutil
 import struct
 import sys
@@ -44,6 +45,7 @@ from freefall.commands import (
 )
 from freefall.elements import ElementTable, parse_table
 from freefall.safety.killswitch import KillSwitch
+from freefall.server import OWNER_APP_ROLE, owner_proof
 from freefall.types import DisplayGeometry
 
 from .overlay import OverlayController, build_ink_item_from_command
@@ -108,6 +110,98 @@ def _foreground_app_info() -> tuple[int, str | None]:
     return int(pid.value), _process_image_name(int(pid.value))
 
 
+def _focus_existing_window(target: str, candidate_exe: str = "") -> bool:
+    """Restore and focus an already-open Windows app/window matching `target`."""
+    if sys.platform != "win32":
+        return False
+    low = (target or "").strip().lower()
+    exe_stem = Path(candidate_exe).stem.lower() if candidate_exe else ""
+    if not low and not exe_stem:
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+        except Exception:
+            dwmapi = None
+        matches: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _is_cloaked(hwnd: int) -> bool:
+            if dwmapi is None:
+                return False
+            cloaked = wintypes.DWORD(0)
+            res = dwmapi.DwmGetWindowAttribute(hwnd, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked))
+            return res == 0 and cloaked.value != 0
+
+        def _proc_stem(hwnd: int) -> str:
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if not pid.value:
+                return ""
+            hproc = kernel32.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not hproc:
+                return ""
+            try:
+                buf = ctypes.create_unicode_buffer(260)
+                sz = wintypes.DWORD(260)
+                if kernel32.QueryFullProcessImageNameW(hproc, 0, buf, ctypes.byref(sz)):
+                    return Path(buf.value[: sz.value]).stem.lower()
+            finally:
+                kernel32.CloseHandle(hproc)
+            return ""
+
+        def _cb(hwnd: int, _lp: int) -> bool:
+            if not user32.IsWindowVisible(hwnd) or _is_cloaked(hwnd):
+                return True
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                if (rect.right - rect.left) <= 1 or (rect.bottom - rect.top) <= 1:
+                    return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            tbuf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, tbuf, length + 1)
+            title = tbuf.value.strip().lower()
+            if not title or title == "itsyours":
+                return True
+            stem = _proc_stem(hwnd)
+            title_match = bool(
+                low and (title == low or title.startswith(low + " ") or title.endswith(" - " + low))
+            )
+            if (exe_stem and stem == exe_stem) or (low and stem == low) or title_match:
+                matches.append(hwnd)
+                return False
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        if not matches:
+            return False
+        hwnd = matches[0]
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+        fg = user32.GetForegroundWindow()
+        fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = kernel32.GetCurrentThreadId()
+        attached = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            user32.BringWindowToTop(hwnd)
+            user32.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                user32.AttachThreadInput(cur_tid, fg_tid, False)
+        return True
+    except Exception:
+        return False
+
+
 def _safe_open_windows_target(name: str) -> tuple[bool, str | None]:
     """Open a named user folder or desktop application safely without shell execution."""
     target = (name or "").strip()
@@ -145,12 +239,19 @@ def _safe_open_windows_target(name: str) -> tuple[bool, str | None]:
         "chrome": "chrome.exe",
         "google chrome": "chrome.exe",
         "firefox": "firefox.exe",
+        "excel": "excel.exe",
+        "microsoft excel": "excel.exe",
+        "word": "winword.exe",
+        "microsoft word": "winword.exe",
+        "powerpoint": "powerpnt.exe",
         "code": "Code.exe",
         "vs code": "Code.exe",
         "vscode": "Code.exe",
         "settings": "ms-settings:",
     }
     candidate = aliases.get(low, target)
+    if _focus_existing_window(target, candidate):
+        return True, None
     if candidate == "ms-settings:":
         os.startfile(candidate)  # noqa: S606
         return True, None
@@ -265,12 +366,14 @@ class ClientSession:
         signals: SessionSignals | None = None,
         capture_enabled: bool = True,
         install_input_hook: bool = True,
+        owner_token: str | None = None,
     ) -> None:
         self.settings = settings
         self.overlay = overlay
         self.signals = signals or SessionSignals()
         self.capture_enabled = capture_enabled
         self.install_input_hook = install_input_hook
+        self.owner_token = owner_token
 
         self.session_id: str | None = None
         self.connected = False
@@ -401,9 +504,15 @@ class ClientSession:
                 self.overlay.model.set_state(BuddyState.PAUSED, text="Stopped")
 
         def on_hook_handle(kind: str, keycode: int | None, tagged: bool, now: float | None = None) -> None:
-            # Clear drawings on single Esc if not a double-Esc kill
-            if not tagged and kind == "key_down" and keycode == 0x1B and self.overlay is not None:
-                if self.overlay.model.ink:
+            if not tagged and kind == "key_down" and self.overlay is not None:
+                if self.overlay.model.confirm is not None:
+                    if keycode == 0x0D:  # Enter -> approve ConfirmPill ("Now")
+                        self.overlay.model.answer_confirm(True)
+                        return
+                    if keycode == 0x1B:  # Esc -> cancel ConfirmPill ("Cancel")
+                        self.overlay.model.answer_confirm(False)
+                # Clear drawings on single Esc if not a double-Esc kill
+                if keycode == 0x1B and self.overlay.model.ink:
                     self.overlay.model.clear_ink(by_user=True)
             orig_handle(kind, keycode, tagged, now)
 
@@ -439,6 +548,7 @@ class ClientSession:
     def resume_input(self) -> None:
         self.stopped = False
         self._move_samples.clear()
+        self._gate = ChangeGate(threshold=1.5, heartbeat_s=1.0)
         self.killswitch = KillSwitch()
         if self._input_monitor is not None:
             self._input_monitor.killswitch = self.killswitch
@@ -494,6 +604,7 @@ class ClientSession:
     def start_listening(self, *, for_live: bool = False) -> None:
         if self._mic_active:
             return
+        self.resume_input()
         try:
             import sounddevice as sd
         except Exception as exc:
@@ -637,6 +748,10 @@ class ClientSession:
         }
         if self.is_private:
             data["target_app"] = self.settings.private_app.strip()
+        if self.owner_token:
+            nonce = secrets.token_hex(32)
+            data["owner_nonce"] = nonce
+            data["owner_proof"] = owner_proof(self.owner_token, OWNER_APP_ROLE, nonce)
         self.send_event("session.create", data)
 
     async def _sender_loop(self, ws: Any) -> None:
@@ -792,7 +907,7 @@ class ClientSession:
         keep, changed, _score = self._gate.check(img, self.clock_now())
         if not keep:
             return
-        jpeg = encode_jpeg(img, 70)
+        jpeg = encode_jpeg(img, 85)
         fw, fh = img.width, img.height
         self._frame_seq += 1
         seq = self._frame_seq
